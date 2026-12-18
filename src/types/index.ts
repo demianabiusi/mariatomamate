@@ -60,6 +60,7 @@ export interface ColumnInfo {
   isUnique: boolean;
   comment?: string;
   collation?: string;
+  extra?: string;
 }
 
 export interface TableIndexInfo {

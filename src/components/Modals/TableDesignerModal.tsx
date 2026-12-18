@@ -50,7 +50,183 @@ export interface DesignerColumn {
   isAutoIncrement: boolean;
   defaultValue: string;
   comment: string;
+  onUpdateClause?: string;
   isNew?: boolean;
+}
+
+const INTEGER_AI_TYPES = new Set(['INT', 'INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT']);
+const TEMPORAL_ON_UPDATE_TYPES = new Set(['DATETIME', 'TIMESTAMP']);
+const STANDARD_ENGINES = ['InnoDB', 'MyISAM', 'MEMORY'];
+
+function escapeSqlString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function parseColumnType(fieldType: string): { baseType: string; lengthStr: string; isUnsigned: boolean } {
+  let baseType = fieldType.toUpperCase().trim();
+  let lengthStr = '';
+  let isUnsigned = false;
+
+  // Strip trailing attributes (UNSIGNED, ZEROFILL) without touching ENUM/SET values inside parentheses
+  const trailingAttrsMatch = baseType.match(/^([A-Z0-9_]+(?:\([^)]*\))?)\s+(.+)$/);
+  if (trailingAttrsMatch) {
+    const attrs = trailingAttrsMatch[2];
+    if (/\bUNSIGNED\b/.test(attrs)) {
+      isUnsigned = true;
+    }
+    baseType = trailingAttrsMatch[1].trim();
+  }
+
+  const parenMatch = baseType.match(/^([A-Z0-9_]+)\((.+)\)$/);
+  if (parenMatch) {
+    baseType = parenMatch[1];
+    lengthStr = parenMatch[2];
+  }
+
+  return { baseType, lengthStr, isUnsigned };
+}
+
+function extractOnUpdateClause(extra?: string): string | undefined {
+  if (!extra) return undefined;
+  const match = extra.match(/on\s+update\s+(current_timestamp(?:\(\d*\))?|localtime(?:\(\d*\))?|localtimestamp(?:\(\d*\))?|now\(\d*\))/i);
+  return match ? `ON UPDATE ${match[1].toUpperCase()}` : undefined;
+}
+
+function formatDefaultClause(
+  defaultValue: string,
+  colType: string,
+  isNullable: boolean,
+  isAutoIncrement: boolean
+): string {
+  if (isAutoIncrement || !defaultValue || !defaultValue.trim()) {
+    return '';
+  }
+
+  const trimmed = defaultValue.trim();
+  const defUpper = trimmed.toUpperCase();
+
+  if (defUpper === 'NULL') {
+    return isNullable ? ' DEFAULT NULL' : '';
+  }
+
+  const category = getTypeCategory(colType);
+
+  // SQL temporal / generator expressions (e.g., CURRENT_TIMESTAMP, current_timestamp(), NOW(), UUID())
+  if (/^(CURRENT_TIMESTAMP|LOCALTIME|LOCALTIMESTAMP|NOW|CURRENT_DATE|CURDATE|CURRENT_TIME|CURTIME|UTC_TIMESTAMP|UTC_DATE|UTC_TIME|SYSDATE|UUID|UUID_SHORT)(\(\d*\))?$/i.test(trimmed)) {
+    return ` DEFAULT ${defUpper}`;
+  }
+
+  // Parenthesized SQL default expressions (e.g., (uuid()), (curdate()))
+  if (/^\(.*\)$/.test(trimmed)) {
+    return ` DEFAULT ${trimmed}`;
+  }
+
+  // Bit literals (e.g., b'0', b'1')
+  if (/^b'[01]+'$/i.test(trimmed)) {
+    return ` DEFAULT ${trimmed}`;
+  }
+
+  // Boolean literals for numeric/boolean columns
+  if ((category === 'numeric' || category === 'other') && (defUpper === 'TRUE' || defUpper === 'FALSE')) {
+    return ` DEFAULT ${defUpper}`;
+  }
+
+  // Numeric literals for numeric/decimal columns
+  if ((category === 'numeric' || category === 'decimal') && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+    return ` DEFAULT ${trimmed}`;
+  }
+
+  // Already single-quoted literal (e.g., MariaDB information_schema returns 'active' or '')
+  if (/^'(?:[^'\\]|\\.|'')*'$/.test(trimmed)) {
+    return ` DEFAULT ${trimmed}`;
+  }
+
+  return ` DEFAULT '${escapeSqlString(trimmed)}'`;
+}
+
+function buildColumnDefinition(col: DesignerColumn, includeName: boolean): string {
+  const safeCol = col.name.trim().replace(/`/g, '');
+  const typeMeta = MYSQL_DATA_TYPES.find(t => t.value === col.type);
+
+  let def = includeName ? `\`${safeCol}\` ${col.type}` : col.type;
+  const allowLength = typeMeta ? (typeMeta.hasLength || !col.isNew) : true;
+  if (allowLength && col.length && col.length.trim()) {
+    def += `(${col.length.trim()})`;
+  }
+  if (col.isUnsigned && (typeMeta ? typeMeta.canUnsigned : true)) {
+    def += ' UNSIGNED';
+  }
+  def += col.isNullable ? ' NULL' : ' NOT NULL';
+  if (col.isAutoIncrement) {
+    def += ' AUTO_INCREMENT';
+  }
+  def += formatDefaultClause(col.defaultValue, col.type, col.isNullable, col.isAutoIncrement);
+  if (col.onUpdateClause && TEMPORAL_ON_UPDATE_TYPES.has(col.type)) {
+    def += ` ${col.onUpdateClause}`;
+  }
+  if (col.comment && col.comment.trim()) {
+    def += ` COMMENT '${escapeSqlString(col.comment)}'`;
+  }
+
+  return def;
+}
+
+function areColumnsEqual(a: DesignerColumn, b: DesignerColumn): boolean {
+  return (
+    a.name.trim() === b.name.trim() &&
+    a.type === b.type &&
+    a.length.trim() === b.length.trim() &&
+    a.isUnsigned === b.isUnsigned &&
+    a.isNullable === b.isNullable &&
+    a.isAutoIncrement === b.isAutoIncrement &&
+    a.defaultValue.trim() === b.defaultValue.trim() &&
+    a.comment.trim() === b.comment.trim() &&
+    (a.onUpdateClause || '') === (b.onUpdateClause || '')
+  );
+}
+
+function getMovedExistingIds(initialColumns: DesignerColumn[], currentColumns: DesignerColumn[], deletedIds: Set<string>): Set<string> {
+  const survivingIds = initialColumns.filter(c => !deletedIds.has(c.id)).map(c => c.id);
+  const currentExistingIds = currentColumns.filter(c => !c.isNew).map(c => c.id);
+  const indexMap = new Map<string, number>();
+  survivingIds.forEach((id, idx) => indexMap.set(id, idx));
+
+  const seq = currentExistingIds.map(id => indexMap.get(id) ?? -1);
+  const n = seq.length;
+  if (n === 0) return new Set();
+
+  // Compute Longest Increasing Subsequence indices to detect minimal set of moved columns
+  const dp = new Array<number>(n).fill(1);
+  const parent = new Array<number>(n).fill(-1);
+  let bestLen = 0;
+  let bestEnd = -1;
+
+  for (let i = 0; i < n; i++) {
+    if (seq[i] === -1) continue;
+    for (let j = 0; j < i; j++) {
+      if (seq[j] !== -1 && seq[j] < seq[i] && dp[j] + 1 > dp[i]) {
+        dp[i] = dp[j] + 1;
+        parent[i] = j;
+      }
+    }
+    if (dp[i] > bestLen) {
+      bestLen = dp[i];
+      bestEnd = i;
+    }
+  }
+
+  const inLis = new Set<string>();
+  let cur = bestEnd;
+  while (cur !== -1) {
+    inLis.add(currentExistingIds[cur]);
+    cur = parent[cur];
+  }
+
+  const moved = new Set<string>();
+  currentExistingIds.forEach(id => {
+    if (!inLis.has(id)) moved.add(id);
+  });
+  return moved;
 }
 
 interface TableDesignerModalProps {
@@ -77,6 +253,8 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
   const [tableComment, setTableComment] = useState<string>('');
 
   const [columns, setColumns] = useState<DesignerColumn[]>([]);
+  const [initialColumns, setInitialColumns] = useState<DesignerColumn[]>([]);
+  const [initialEngine, setInitialEngine] = useState<string>('InnoDB');
   const [deletedColumns, setDeletedColumns] = useState<DesignerColumn[]>([]);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [activeTab, setActiveTab] = useState<'designer' | 'sql'>('designer');
@@ -105,6 +283,8 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
       const defaultTable = 'nueva_tabla';
       setCurrentTableName(defaultTable);
       setEngine('InnoDB');
+      setInitialEngine('InnoDB');
+      setInitialColumns([]);
       setCharset('utf8mb4');
       setCollation('utf8mb4_unicode_ci');
       setTableComment('');
@@ -159,23 +339,12 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
         const res = await window.electronAPI.getTableDetails(tbl);
         if (res.success && res.data) {
           const details: TableDetails = res.data;
-          if (details.engine) setEngine(details.engine);
+          const loadedEngine = details.engine || 'InnoDB';
+          setEngine(loadedEngine);
+          setInitialEngine(loadedEngine);
 
           const loadedCols: DesignerColumn[] = details.columns.map((c) => {
-            let baseType = c.fieldType.toUpperCase();
-            let lengthStr = '';
-            let isUnsigned = false;
-
-            if (baseType.includes('UNSIGNED')) {
-              isUnsigned = true;
-              baseType = baseType.replace('UNSIGNED', '').trim();
-            }
-
-            const parenMatch = baseType.match(/^([A-Z0-9_]+)\(([^)]+)\)$/);
-            if (parenMatch) {
-              baseType = parenMatch[1];
-              lengthStr = parenMatch[2];
-            }
+            const { baseType, lengthStr, isUnsigned } = parseColumnType(c.fieldType);
 
             return {
               id: 'col_' + Math.random().toString(36).substring(2, 9),
@@ -189,11 +358,13 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
               isAutoIncrement: Boolean(c.isAutoIncrement || (c.extra && c.extra.toLowerCase().includes('auto_increment'))),
               defaultValue: c.defaultValue ?? '',
               comment: c.comment ?? '',
+              onUpdateClause: extractOnUpdateClause(c.extra),
               isNew: false
             };
           });
 
           setColumns(loadedCols);
+          setInitialColumns(loadedCols);
         }
       }
     } catch (err: any) {
@@ -204,66 +375,131 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
   };
 
   const handleAddColumn = () => {
-    const newCol: DesignerColumn = {
-      id: 'col_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
-      name: `col_${columns.length + 1}`,
-      type: 'VARCHAR',
-      length: '255',
-      isUnsigned: false,
-      isNullable: true,
-      isPrimaryKey: false,
-      isAutoIncrement: false,
-      defaultValue: '',
-      comment: '',
-      isNew: true
-    };
-    setColumns([...columns, newCol]);
+    setColumns(prev => [
+      ...prev,
+      {
+        id: 'col_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
+        name: `col_${prev.length + 1}`,
+        type: 'VARCHAR',
+        length: '255',
+        isUnsigned: false,
+        isNullable: true,
+        isPrimaryKey: false,
+        isAutoIncrement: false,
+        defaultValue: '',
+        comment: '',
+        isNew: true
+      }
+    ]);
   };
 
   const handleDuplicateColumn = (colToDuplicate: DesignerColumn) => {
+    const typeMeta = MYSQL_DATA_TYPES.find(t => t.value === colToDuplicate.type);
     const newCol: DesignerColumn = {
       ...colToDuplicate,
       id: 'col_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
       name: `${colToDuplicate.name}_copia`,
+      length: typeMeta ? (typeMeta.hasLength ? colToDuplicate.length : '') : colToDuplicate.length,
       originalName: undefined,
       isPrimaryKey: false,
       isAutoIncrement: false,
       isNew: true
     };
-    setColumns([...columns, newCol]);
+    setColumns(prev => [...prev, newCol]);
   };
 
   const handleDeleteColumn = (id: string) => {
-    const colToDelete = columns.find(c => c.id === id);
-    if (colToDelete && !colToDelete.isNew) {
-      setDeletedColumns([...deletedColumns, colToDelete]);
-    }
-    setColumns(columns.filter(c => c.id !== id));
+    setColumns(prev => {
+      const colToDelete = prev.find(c => c.id === id);
+      if (colToDelete && !colToDelete.isNew) {
+        setDeletedColumns(delPrev =>
+          delPrev.some(d => d.id === colToDelete.id) ? delPrev : [...delPrev, colToDelete]
+        );
+      }
+      return prev.filter(c => c.id !== id);
+    });
   };
 
   const handleMoveColumn = (index: number, direction: 'up' | 'down') => {
-    if (direction === 'up' && index === 0) return;
-    if (direction === 'down' && index === columns.length - 1) return;
+    setColumns(prev => {
+      if (direction === 'up' && index === 0) return prev;
+      if (direction === 'down' && index === prev.length - 1) return prev;
 
-    const targetIndex = direction === 'up' ? index - 1 : index + 1;
-    const newCols = [...columns];
-    const temp = newCols[index];
-    newCols[index] = newCols[targetIndex];
-    newCols[targetIndex] = temp;
-    setColumns(newCols);
+      const targetIndex = direction === 'up' ? index - 1 : index + 1;
+      const newCols = [...prev];
+      const temp = newCols[index];
+      newCols[index] = newCols[targetIndex];
+      newCols[targetIndex] = temp;
+      return newCols;
+    });
+  };
+
+  const handleUpdateColumnFields = (id: string, patch: Partial<DesignerColumn>) => {
+    setColumns(prev => prev.map(col => (col.id === id ? { ...col, ...patch } : col)));
+  };
+
+  const handleTogglePrimaryKey = (col: DesignerColumn) => {
+    const isPk = !col.isPrimaryKey;
+    const patch: Partial<DesignerColumn> = { isPrimaryKey: isPk };
+    if (isPk) {
+      patch.isNullable = false;
+      if (col.defaultValue.trim().toUpperCase() === 'NULL') {
+        patch.defaultValue = '';
+      }
+    }
+    handleUpdateColumnFields(col.id, patch);
+  };
+
+  const handleToggleAutoIncrement = (col: DesignerColumn) => {
+    const isAi = !col.isAutoIncrement;
+    const patch: Partial<DesignerColumn> = { isAutoIncrement: isAi };
+    if (isAi) {
+      patch.isPrimaryKey = true;
+      patch.isNullable = false;
+      patch.defaultValue = '';
+    }
+    handleUpdateColumnFields(col.id, patch);
+  };
+
+  const handleToggleNullable = (col: DesignerColumn) => {
+    const nextNullable = !col.isNullable;
+    const patch: Partial<DesignerColumn> = { isNullable: nextNullable };
+    if (!nextNullable && col.defaultValue.trim().toUpperCase() === 'NULL') {
+      patch.defaultValue = '';
+    }
+    handleUpdateColumnFields(col.id, patch);
   };
 
   const handleUpdateColumn = (id: string, field: keyof DesignerColumn, value: any) => {
-    setColumns(columns.map(col => {
+    setColumns(prev => prev.map(col => {
       if (col.id === id) {
         const updated = { ...col, [field]: value };
         if (field === 'type') {
-          const typeMeta = MYSQL_DATA_TYPES.find(t => t.value === value);
-          if (typeMeta?.hasLength && !updated.length) {
-            updated.length = typeMeta.defaultLength || '';
+          const prevMeta = MYSQL_DATA_TYPES.find(t => t.value === col.type);
+          const nextMeta = MYSQL_DATA_TYPES.find(t => t.value === value);
+
+          if (nextMeta) {
+            if (!nextMeta.hasLength) {
+              updated.length = '';
+            } else if (
+              !updated.length ||
+              prevMeta?.category !== nextMeta.category ||
+              updated.length === prevMeta?.defaultLength
+            ) {
+              updated.length = nextMeta.defaultLength || '';
+            }
+
+            if (!nextMeta.canUnsigned) {
+              updated.isUnsigned = false;
+            }
           }
-          if (!typeMeta?.canUnsigned) {
-            updated.isUnsigned = false;
+
+          if (!INTEGER_AI_TYPES.has(String(value))) {
+            updated.isAutoIncrement = false;
+          }
+
+          if (!TEMPORAL_ON_UPDATE_TYPES.has(String(value))) {
+            updated.onUpdateClause = undefined;
           }
         }
         return updated;
@@ -312,34 +548,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
         const safeCol = col.name.trim().replace(/`/g, '');
         if (!safeCol) return;
 
-        let colDef = `\`${safeCol}\` ${col.type}`;
-        if (col.length && col.length.trim()) {
-          colDef += `(${col.length.trim()})`;
-        }
-        if (col.isUnsigned) {
-          colDef += ' UNSIGNED';
-        }
-        if (!col.isNullable) {
-          colDef += ' NOT NULL';
-        } else {
-          colDef += ' NULL';
-        }
-        if (col.isAutoIncrement) {
-          colDef += ' AUTO_INCREMENT';
-        }
-        if (col.defaultValue && col.defaultValue.trim()) {
-          const defUpper = col.defaultValue.trim().toUpperCase();
-          if (defUpper === 'NULL' || defUpper === 'CURRENT_TIMESTAMP' || defUpper === 'NOW()') {
-            colDef += ` DEFAULT ${defUpper}`;
-          } else {
-            colDef += ` DEFAULT '${col.defaultValue.replace(/'/g, "\\'")}'`;
-          }
-        }
-        if (col.comment && col.comment.trim()) {
-          colDef += ` COMMENT '${col.comment.replace(/'/g, "\\'")}'`;
-        }
-
-        lines.push(`    ${colDef}`);
+        lines.push(`    ${buildColumnDefinition(col, true)}`);
 
         if (col.isPrimaryKey) {
           primaryKeys.push(`\`${safeCol}\``);
@@ -354,56 +563,83 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
       ddl += lines.join(',\n');
       ddl += `\n) ENGINE=${engine} DEFAULT CHARSET=${charset} COLLATE=${collation}`;
       if (tableComment.trim()) {
-        ddl += ` COMMENT='${tableComment.replace(/'/g, "\\'")}'`;
+        ddl += ` COMMENT='${escapeSqlString(tableComment)}'`;
       }
       ddl += ';';
 
       return ddl;
     } else {
       // 2. ALTER TABLE
-      const alterStatements: string[] = [];
+      const alterClauses: string[] = [];
+      const initialById = new Map<string, DesignerColumn>(initialColumns.map(c => [c.id, c]));
+      const deletedIds = new Set<string>(deletedColumns.map(c => c.id));
+      const movedExistingIds = getMovedExistingIds(initialColumns, columns, deletedIds);
+
+      const initialPkIds = initialColumns.filter(c => c.isPrimaryKey).map(c => c.id);
+      const currentPkCols = columns.filter(c => c.isPrimaryKey && c.name.trim().replace(/`/g, ''));
+      const currentPkIds = currentPkCols.map(c => c.id);
+      const pkChanged =
+        initialPkIds.length !== currentPkIds.length ||
+        initialPkIds.some((id, idx) => id !== currentPkIds[idx]);
+
+      // Drop old primary key first if PK definition changed
+      if (pkChanged && initialPkIds.length > 0) {
+        alterClauses.push('DROP PRIMARY KEY');
+      }
 
       // Deleted columns
       deletedColumns.forEach(delCol => {
         if (delCol.originalName) {
-          alterStatements.push(`ALTER TABLE \`${safeTable}\` DROP COLUMN \`${delCol.originalName}\`;`);
+          alterClauses.push(`DROP COLUMN \`${delCol.originalName.replace(/`/g, '')}\``);
         }
       });
 
       // Added or Modified columns
-      columns.forEach(col => {
+      columns.forEach((col, index) => {
         const safeCol = col.name.trim().replace(/`/g, '');
         if (!safeCol) return;
 
-        let colDef = `${col.type}`;
-        if (col.length && col.length.trim()) colDef += `(${col.length.trim()})`;
-        if (col.isUnsigned) colDef += ' UNSIGNED';
-        colDef += col.isNullable ? ' NULL' : ' NOT NULL';
-        if (col.isAutoIncrement) colDef += ' AUTO_INCREMENT';
-        if (col.defaultValue && col.defaultValue.trim()) {
-          const defUpper = col.defaultValue.trim().toUpperCase();
-          if (defUpper === 'NULL' || defUpper === 'CURRENT_TIMESTAMP') {
-            colDef += ` DEFAULT ${defUpper}`;
-          } else {
-            colDef += ` DEFAULT '${col.defaultValue.replace(/'/g, "\\'")}'`;
-          }
-        }
-        if (col.comment && col.comment.trim()) {
-          colDef += ` COMMENT '${col.comment.replace(/'/g, "\\'")}'`;
-        }
+        const colDef = buildColumnDefinition(col, false);
+        const prevColName = index > 0 ? columns[index - 1].name.trim().replace(/`/g, '') : '';
+        const positionClause = index === 0 ? ' FIRST' : (prevColName ? ` AFTER \`${prevColName}\`` : '');
 
         if (col.isNew) {
-          alterStatements.push(`ALTER TABLE \`${safeTable}\` ADD COLUMN \`${safeCol}\` ${colDef};`);
-        } else if (col.originalName && col.originalName !== safeCol) {
-          alterStatements.push(`ALTER TABLE \`${safeTable}\` CHANGE COLUMN \`${col.originalName}\` \`${safeCol}\` ${colDef};`);
+          const hasExistingAfter = columns.slice(index + 1).some(c => !c.isNew);
+          alterClauses.push(`ADD COLUMN \`${safeCol}\` ${colDef}${hasExistingAfter ? positionClause : ''}`);
         } else {
-          alterStatements.push(`ALTER TABLE \`${safeTable}\` MODIFY COLUMN \`${safeCol}\` ${colDef};`);
+          const initialCol = initialById.get(col.id);
+          const isRenamed = Boolean(col.originalName && col.originalName !== safeCol);
+          const isModified = !initialCol || !areColumnsEqual(col, initialCol);
+          const isMoved = movedExistingIds.has(col.id);
+
+          if (isRenamed || isModified || isMoved) {
+            const moveSuffix = isMoved ? positionClause : '';
+            if (isRenamed && col.originalName) {
+              alterClauses.push(`CHANGE COLUMN \`${col.originalName.replace(/`/g, '')}\` \`${safeCol}\` ${colDef}${moveSuffix}`);
+            } else {
+              alterClauses.push(`MODIFY COLUMN \`${safeCol}\` ${colDef}${moveSuffix}`);
+            }
+          }
         }
       });
 
-      return alterStatements.join('\n\n');
+      // Re-create primary key if changed
+      if (pkChanged && currentPkCols.length > 0) {
+        const pkList = currentPkCols.map(c => `\`${c.name.trim().replace(/`/g, '')}\``).join(', ');
+        alterClauses.push(`ADD PRIMARY KEY (${pkList})`);
+      }
+
+      if (engine && engine !== initialEngine) {
+        alterClauses.push(`ENGINE=${engine}`);
+      }
+
+      if (alterClauses.length === 0) {
+        return '';
+      }
+
+      return `ALTER TABLE \`${safeTable}\`\n    ${alterClauses.join(',\n    ')};`;
     }
-  }, [currentTableName, isEditMode, columns, deletedColumns, engine, charset, collation, tableComment]);
+  }, [currentTableName, isEditMode, columns, initialColumns, deletedColumns, engine, initialEngine, charset, collation, tableComment]);
 
   const handleExecute = async () => {
     if (!generatedSql.trim()) return;
@@ -485,6 +721,9 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                 <option value="InnoDB">InnoDB (Transacciones / FKs)</option>
                 <option value="MyISAM">MyISAM</option>
                 <option value="MEMORY">MEMORY</option>
+                {engine && !STANDARD_ENGINES.includes(engine) && (
+                  <option value={engine}>{engine}</option>
+                )}
               </select>
             </div>
 
@@ -674,6 +913,9 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                       {filteredColumns.map((col) => {
                         const originalIndex = columns.findIndex(c => c.id === col.id);
                         const typeMeta = MYSQL_DATA_TYPES.find(t => t.value === col.type);
+                        const isKnownType = Boolean(typeMeta);
+                        const showLengthInput = isKnownType ? Boolean(typeMeta?.hasLength) : Boolean(col.length);
+                        const canAutoIncrement = INTEGER_AI_TYPES.has(col.type);
 
                         return (
                           <tr 
@@ -735,25 +977,30 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                                   onChange={(e) => handleUpdateColumn(col.id, 'type', e.target.value)}
                                   className="w-full bg-zinc-950 border border-zinc-700/80 focus:border-emerald-500 rounded-lg px-2 py-1.5 text-xs text-zinc-100 font-mono font-medium focus:outline-none"
                                 >
-                                  {TYPE_GROUPS.map(group => (
-                                    <optgroup key={group.key} label={`── ${group.label} ──`} className="bg-zinc-900 text-zinc-400 font-sans font-semibold">
-                                      {group.types.map(tVal => {
-                                        const meta = MYSQL_DATA_TYPES.find(m => m.value === tVal);
-                                        return (
-                                          <option key={tVal} value={tVal} className="bg-zinc-950 text-zinc-200 font-mono font-normal">
-                                            {tVal} {meta?.hint ? `(${meta.hint})` : ''}
-                                          </option>
-                                        );
-                                      })}
-                                    </optgroup>
-                                  ))}
-                                </select>
-                              </div>
-                            </td>
+                                    {TYPE_GROUPS.map(group => (
+                                      <optgroup key={group.key} label={`── ${group.label} ──`} className="bg-zinc-900 text-zinc-400 font-sans font-semibold">
+                                        {group.types.map(tVal => {
+                                          const meta = MYSQL_DATA_TYPES.find(m => m.value === tVal);
+                                          return (
+                                            <option key={tVal} value={tVal} className="bg-zinc-950 text-zinc-200 font-mono font-normal">
+                                              {tVal} {meta?.hint ? `(${meta.hint})` : ''}
+                                            </option>
+                                          );
+                                        })}
+                                      </optgroup>
+                                    ))}
+                                    {col.type && !isKnownType && (
+                                      <option value={col.type} className="bg-zinc-950 text-zinc-200 font-mono font-normal">
+                                        {col.type}
+                                      </option>
+                                    )}
+                                  </select>
+                                </div>
+                              </td>
 
                             {/* Length / Precision */}
                             <td className="px-2 py-2 text-center">
-                              {typeMeta?.hasLength ? (
+                              {showLengthInput ? (
                                 <input
                                   type="text"
                                   value={col.length}
@@ -772,13 +1019,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                             <td className="px-2 py-2 text-center">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const isPk = !col.isPrimaryKey;
-                                  handleUpdateColumn(col.id, 'isPrimaryKey', isPk);
-                                  if (isPk) {
-                                    handleUpdateColumn(col.id, 'isNullable', false);
-                                  }
-                                }}
+                                onClick={() => handleTogglePrimaryKey(col)}
                                 className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono font-bold transition-all ${
                                   col.isPrimaryKey
                                     ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50 shadow-xs shadow-amber-500/20'
@@ -795,15 +1036,8 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                             <td className="px-2 py-2 text-center">
                               <button
                                 type="button"
-                                disabled={!typeMeta?.canUnsigned && col.type !== 'INT' && col.type !== 'BIGINT' && col.type !== 'SMALLINT' && col.type !== 'TINYINT' && col.type !== 'MEDIUMINT'}
-                                onClick={() => {
-                                  const isAi = !col.isAutoIncrement;
-                                  handleUpdateColumn(col.id, 'isAutoIncrement', isAi);
-                                  if (isAi) {
-                                    handleUpdateColumn(col.id, 'isPrimaryKey', true);
-                                    handleUpdateColumn(col.id, 'isNullable', false);
-                                  }
-                                }}
+                                disabled={!canAutoIncrement}
+                                onClick={() => handleToggleAutoIncrement(col)}
                                 className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono font-bold transition-all disabled:opacity-20 disabled:pointer-events-none ${
                                   col.isAutoIncrement
                                     ? 'bg-cyan-500/25 text-cyan-300 border border-cyan-500/50 shadow-xs shadow-cyan-500/20'
@@ -821,7 +1055,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                               <button
                                 type="button"
                                 disabled={col.isPrimaryKey}
-                                onClick={() => handleUpdateColumn(col.id, 'isNullable', !col.isNullable)}
+                                onClick={() => handleToggleNullable(col)}
                                 className={`inline-flex items-center justify-center px-2 py-1 rounded-md text-[11px] font-mono transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
                                   col.isNullable
                                     ? 'bg-zinc-800 text-zinc-300 border border-zinc-700 hover:border-zinc-600'
@@ -929,6 +1163,9 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                   {filteredColumns.map((col) => {
                     const originalIndex = columns.findIndex(c => c.id === col.id);
                     const typeMeta = MYSQL_DATA_TYPES.find(t => t.value === col.type);
+                    const isKnownType = Boolean(typeMeta);
+                    const showLengthInput = isKnownType ? Boolean(typeMeta?.hasLength) : Boolean(col.length);
+                    const canAutoIncrement = INTEGER_AI_TYPES.has(col.type);
 
                     return (
                       <div 
@@ -1032,6 +1269,11 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                                     ))}
                                   </optgroup>
                                 ))}
+                                {col.type && !isKnownType && (
+                                  <option value={col.type} className="bg-zinc-950 text-zinc-200 font-mono">
+                                    {col.type}
+                                  </option>
+                                )}
                               </select>
                             </div>
                           </div>
@@ -1040,7 +1282,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                             <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1">
                               Longitud / Args
                             </label>
-                            {typeMeta?.hasLength ? (
+                            {showLengthInput ? (
                               <input
                                 type="text"
                                 value={col.length}
@@ -1063,11 +1305,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                           {/* PK button */}
                           <button
                             type="button"
-                            onClick={() => {
-                              const isPk = !col.isPrimaryKey;
-                              handleUpdateColumn(col.id, 'isPrimaryKey', isPk);
-                              if (isPk) handleUpdateColumn(col.id, 'isNullable', false);
-                            }}
+                            onClick={() => handleTogglePrimaryKey(col)}
                             className={`px-2 py-1 rounded text-[11px] font-mono font-bold flex items-center gap-1 transition-all ${
                               col.isPrimaryKey
                                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
@@ -1080,15 +1318,8 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                           {/* AI button */}
                           <button
                             type="button"
-                            disabled={!typeMeta?.canUnsigned && col.type !== 'INT' && col.type !== 'BIGINT'}
-                            onClick={() => {
-                              const isAi = !col.isAutoIncrement;
-                              handleUpdateColumn(col.id, 'isAutoIncrement', isAi);
-                              if (isAi) {
-                                handleUpdateColumn(col.id, 'isPrimaryKey', true);
-                                handleUpdateColumn(col.id, 'isNullable', false);
-                              }
-                            }}
+                            disabled={!canAutoIncrement}
+                            onClick={() => handleToggleAutoIncrement(col)}
                             className={`px-2 py-1 rounded text-[11px] font-mono font-bold flex items-center gap-1 transition-all disabled:opacity-20 ${
                               col.isAutoIncrement
                                 ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/50'
@@ -1102,7 +1333,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                           <button
                             type="button"
                             disabled={col.isPrimaryKey}
-                            onClick={() => handleUpdateColumn(col.id, 'isNullable', !col.isNullable)}
+                            onClick={() => handleToggleNullable(col)}
                             className={`px-2 py-1 rounded text-[11px] font-mono transition-all disabled:opacity-40 ${
                               col.isNullable
                                 ? 'bg-zinc-800 text-zinc-300 border border-zinc-700'
@@ -1189,7 +1420,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
                 </span>
               </div>
               <pre className="flex-1 p-5 bg-zinc-950 border border-zinc-800 rounded-xl font-mono text-xs text-emerald-300 overflow-auto whitespace-pre-wrap select-text leading-relaxed shadow-inner">
-                {generatedSql}
+                {generatedSql || '-- Sin cambios pendientes respecto a la estructura actual de la tabla.'}
               </pre>
             </div>
           )}
@@ -1209,7 +1440,8 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
           <button
             type="button"
             onClick={handleOpenInEditor}
-            className="flex items-center gap-1.5 px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl text-xs font-medium border border-zinc-700 transition-colors"
+            disabled={!generatedSql.trim()}
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-200 rounded-xl text-xs font-medium border border-zinc-700 transition-colors"
             title="Abrir sentencia en pestaña SQL para revisar antes de ejecutar"
           >
             <FileCode className="w-3.5 h-3.5 text-blue-400" />
@@ -1227,7 +1459,7 @@ export const TableDesignerModal: React.FC<TableDesignerModalProps> = ({
             <button
               type="button"
               onClick={handleExecute}
-              disabled={isExecuting || columns.length === 0}
+              disabled={isExecuting || columns.length === 0 || !generatedSql.trim()}
               className="flex items-center gap-2 px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold rounded-xl text-xs shadow-lg shadow-emerald-600/20 transition-all active:scale-95"
             >
               <Play className="w-3.5 h-3.5 fill-current" />

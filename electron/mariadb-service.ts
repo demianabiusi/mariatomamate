@@ -29,6 +29,7 @@ export interface MySqlTableColumn {
   isUnique: boolean;
   comment?: string;
   collation?: string;
+  extra?: string;
 }
 
 export interface MySqlTableIndex {
@@ -1766,7 +1767,8 @@ export class MariaDbService {
         isAutoIncrement: (c.EXTRA || '').toLowerCase().includes('auto_increment'),
         isUnique: c.COLUMN_KEY === 'UNI',
         comment: c.COLUMN_COMMENT || undefined,
-        collation: c.COLLATION_NAME || undefined
+        collation: c.COLLATION_NAME || undefined,
+        extra: c.EXTRA || undefined
       }));
 
       // 2. Indexes
